@@ -5,9 +5,10 @@ Contract
 ``SCHEMA``
     Record fields, in order: ('ticket', 'lane', 'role', 'weight', 'wait', 'seats').
 ``FACETS``
-    The queryable families: ('lane', 'role', 'waitb', 'seatb', 'pressb').  The two spelled families are read with
-    the record rule; the three folded families carry a published code set and
-    never depend on how a record was spelled.
+    The queryable families: ('lane', 'role', 'waitb', 'seatb', 'pressb').  The
+    two spelled families are read with the record rule; the three folded
+    families carry a published code set and never depend on how a record was
+    spelled.
 ``normalize_record(raw, meter=None) -> dict``
     Canonical record with exactly the keys in :data:`SCHEMA`.  The identifier
     keeps its case, a spelled family loses surrounding blanks and case, a code
@@ -16,10 +17,10 @@ Contract
 ``normalize_request(raw, meter=None) -> dict``
     Canonical probe with ``rid``, ``facet``, ``key`` and ``want``; the key is
     folded through the same rule the family uses on records.
-``ingest_batch(rows, meter=None)`` / ``request_batch(requests, meter=None)``
+``ingest_batch(rows, meter=None, seen=None)`` / ``request_batch(requests, meter=None)``
     Split one batch into parsed items and refused ones, keeping the position and
-    the reason of every refusal.  A repeated identity -- ticket -- is
-    refused as ``duplicate:ticket``.
+    the reason of every refusal.  A repeated identity -- ticket -- is refused as
+    ``duplicate:ticket``.
 
 Cost model
 ----------
@@ -35,18 +36,23 @@ SCHEMA = ('ticket', 'lane', 'role', 'weight', 'wait', 'seats')
 FACETS = ('lane', 'role', 'waitb', 'seatb', 'pressb')
 MAX_HEAD = 6
 MAX_ID = 18
+MAX_WORD = 16
 ID_FIELD = 'ticket'
 IDENTITY = (('ticket',))
 
 RULES = {
-    'ticket': ('token', 18),
-    'lane': ('word', 16),
+    'ticket': ('token', MAX_ID),
+    'lane': ('word', MAX_WORD),
     'role': ('code', ('vanguard', 'duelist', 'support', 'controller')),
     'weight': ('int', 1, 9),
     'wait': ('int', 0, 45),
-    'seats': ('int', 1, 5)
+    'seats': ('int', 1, 5),
 }
-FACET_CODES = {'waitb': ('w0', 'w1', 'w2', 'w3'), 'seatb': ('s1', 's2', 's3', 's4'), 'pressb': ('p0', 'p1', 'p2', 'p3')}
+FACET_CODES = {
+    'waitb': ('w0', 'w1', 'w2', 'w3'),
+    'seatb': ('s1', 's2', 's3', 's4'),
+    'pressb': ('p0', 'p1', 'p2', 'p3'),
+}
 
 _TOKEN = frozenset(string.ascii_letters + string.digits + "_-")
 _WORD = frozenset(string.ascii_lowercase + string.digits + "_-")
@@ -116,7 +122,7 @@ def _read(name, value):
 
 
 def normalize_record(raw, meter=None):
-    """Copy one raw record field by field."""
+    """Copy one raw record field by field, charging one unit per field read."""
     if not isinstance(raw, dict):
         bump(meter, "ingest_ops", len(SCHEMA))
         raise Rejected("not-a-mapping")
@@ -125,72 +131,77 @@ def normalize_record(raw, meter=None):
         bump(meter, "ingest_ops")
         if name not in raw:
             raise Rejected("missing:" + name)
-        value = raw[name]
-        if isinstance(value, str):
-            value = value.strip().lower()
-        out[name] = value
+        out[name] = _read(name, raw[name])
     return out
 
 
-def _facet_value(field, value):
-    if field in RULES:
-        return _read(field, value)
-    allowed = FACET_CODES.get(field)
-    if allowed is None:
-        raise Rejected("bad:field")
-    if not isinstance(value, str):
-        raise Rejected("bad:value")
-    return _code(value, "value", allowed)
-
-
 def normalize_request(raw, meter=None):
-    """Copy one raw probe field by field."""
+    """Fold one raw probe into its canonical form or raise :class:`Rejected`."""
     if not isinstance(raw, dict):
         raise Rejected("not-a-mapping")
-    return {
-        "rid": raw.get("rid"),
-        "facet": raw.get("facet"),
-        "key": raw.get("key"),
-        "want": raw.get("want"),
-    }
+    rid = _token(raw.get("rid"), "rid", MAX_ID)
+    facet = _code(raw.get("facet"), "facet", FACETS)
+    if facet in RULES:
+        key = _read(facet, raw.get("key"))
+    else:
+        allowed = FACET_CODES[facet]
+        key = _code(raw.get("key"), "key", allowed)
+    want = _int(raw.get("want"), "want", 1, MAX_HEAD)
+    return {"rid": rid, "facet": facet, "key": key, "want": want}
 
 
 def _identity(item):
     return tuple(item[name] for name in IDENTITY)
 
 
-def _split(items, fold, charge, identity, identity_of, seen=None):
+def ingest_batch(rows, meter=None, seen=None):
+    """Canonicalise a batch of records, dropping repeats and bad ones.
+
+    A ticket already present in ``seen`` (or seen earlier in this batch) is
+    refused as ``duplicate:ticket``.  Every refusal is tallied by reason in
+    ``meter['reason_counts']``.
+    """
+    owned = seen is None
+    if owned:
+        seen = set()
     accepted = []
     rejected = []
-    for position, raw in enumerate(items):
+    reasons = {}
+    for position, raw in enumerate(rows):
         try:
-            item = fold(raw)
+            item = normalize_record(raw, meter)
         except Rejected as exc:
-            rejected.append({"index": position, "reason": str(exc)})
+            reason = str(exc)
+            rejected.append({"index": position, "reason": reason})
+            reasons[reason] = reasons.get(reason, 0) + 1
             continue
-        charge()
+        identity = _identity(item)
+        bump(meter, "ingest_ops")
+        if identity in seen:
+            reason = "duplicate:ticket"
+            rejected.append({"index": position, "reason": reason})
+            reasons[reason] = reasons.get(reason, 0) + 1
+            continue
+        seen.add(identity)
         accepted.append(item)
+    if meter is not None and reasons:
+        tally = meter.setdefault("reason_counts", {})
+        for reason, count in reasons.items():
+            tally[reason] = tally.get(reason, 0) + count
     return {"accepted": accepted, "rejected": rejected}
 
 
-def ingest_batch(rows, meter=None, seen=None):
-    """Canonicalise a batch of records, dropping repeats and bad ones."""
-    return _split(
-        list(rows),
-        lambda raw: normalize_record(raw, meter),
-        lambda: bump(meter, "ingest_ops"),
-        "ticket",
-        _identity,
-        seen,
-    )
-
-
 def request_batch(requests, meter=None):
-    """Canonicalise a batch of probes, dropping repeats and bad ones."""
-    return _split(
-        list(requests),
-        lambda raw: normalize_request(raw, meter),
-        lambda: None,
-        "rid",
-        lambda item: item["rid"],
-    )
+    """Canonicalise a batch of probes, dropping the bad ones.
+
+    Probe parsing is free: no cost counters move.  Refusals keep their position
+    and reason.
+    """
+    accepted = []
+    rejected = []
+    for position, raw in enumerate(requests):
+        try:
+            accepted.append(normalize_request(raw, meter))
+        except Rejected as exc:
+            rejected.append({"index": position, "reason": str(exc)})
+    return {"accepted": accepted, "rejected": rejected}
